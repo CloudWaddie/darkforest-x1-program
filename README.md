@@ -50,6 +50,50 @@ Move fees apply to: `initialize_planet`, `launch_fleet`, `upgrade_planet`.
 
 ---
 
+## Stealth Mode Schedule
+
+Each 30-day round alternates between **LIGHT** and **DARK** periods. During dark periods, the battlefield goes silent — destinations are hidden, fees rise, and anything unrevealed at the Final Reveal is destroyed.
+
+| Period | Days | Duration | Mode |
+|--------|------|----------|------|
+| Opening | 0–3 | 3 days | 🟡 LIGHT |
+| Dark #1 | 3–5 | 48 hrs | 🔴 DARK |
+| Light #2 | 5–8 | 3 days | 🟡 LIGHT |
+| Dark #2 | 8–10 | 48 hrs | 🔴 DARK |
+| Light #3 | 10–13 | 3 days | 🟡 LIGHT |
+| Dark #3 | 13–15 | 48 hrs | 🔴 DARK |
+| Light #4 | 15–18 | 3 days | 🟡 LIGHT |
+| Dark #4 | 18–20 | 48 hrs | 🔴 DARK |
+| Final Push | 20–27 | 7 days | 🟡 LIGHT |
+| **Final Dark** | **27–29** | **48 hrs** | **🔴 DARK** |
+| **REVEAL** | **Day 29+** | — | **💥 END** |
+
+### What Changes During Dark Periods
+
+| Feature | LIGHT | DARK |
+|---------|-------|------|
+| Move fees | Base tier | **1.5× base** (STEALTH_MOVE_MULTIPLIER = 15/10) |
+| Fleet destinations | Visible OR hashed (player choice) | **Hash REQUIRED** (non-zero move_hash enforced) |
+| Planet changes | Visible | Hidden (no public signals) |
+| Stealth flag | `stealth_mode_active = false` | `stealth_mode_active = true` |
+
+### Syncing the On-Chain Stealth Flag
+
+The stealth flag is **not automatic** — anyone can call `toggle_stealth_mode()` to sync it with the current block time. Clients should call this at period transitions.
+
+### The Final Reveal
+
+After **Day 29** (elapsed ≥ 29 × 86,400 seconds from round start):
+1. Anyone calls `trigger_final_reveal()` — this ends the game
+2. `round_state.final_stealth_triggered = true`, `is_active = false`
+3. **All unrevealed in-flight fleets are auto-destroyed** — the owner loses those troops with no combat (handled on any subsequent resolve/reveal call)
+4. Admin calls `finalize_round()` to lock scores and open prize claims
+5. Players call `claim_prize(rank)` to collect winnings
+
+> ⚠️ `finalize_round()` requires `final_stealth_triggered == true`. The game cannot be ended early.
+
+---
+
 ## Instructions
 
 ### `initialize_round(round_id)`
@@ -91,8 +135,14 @@ Spend silver to upgrade a planet you own. Costs a move fee.
 - `upgrade_type = 1` → Defense +20
 - `upgrade_type = 2` → Speed tier upgrade
 
+### `toggle_stealth_mode()`
+Permissionless. Anyone can call this to sync `round_state.stealth_mode_active` with the current block time. Evaluates `is_stealth_mode(round_start, now)` and updates the flag. Emits `StealthModeChanged` event.
+
+### `trigger_final_reveal()`
+Permissionless. Can only be called after Day 29 (elapsed ≥ 29 × 86,400s). Sets `final_stealth_triggered = true` and `is_active = false`. All subsequent `reveal_move` / `resolve_arrival` calls for unrevealed fleets will auto-destroy those fleets. Emits `FinalReveal` event.
+
 ### `finalize_round()`
-*Admin only.* Call after `end_time`. Locks the round, enables prize claims.
+*Admin only.* Requires `final_stealth_triggered == true`. Locks the round, enables prize claims.
 
 ### `claim_prize(rank)`
 *After round is finalized.* Player claims their prize for finishing in the given rank.
@@ -190,15 +240,19 @@ bash scripts/deploy.sh https://rpc.mainnet.x1.xyz ~/.config/solana/id.json
 ## Constants
 
 ```rust
-ENTRY_FEE_LAMPORTS    = 10_000_000_000  // 10 XNT
-HOUSE_PCT             = 60
-PRIZE_PCT             = 40
-TREASURY              = "TiPy76viRMRTcKsZMfNp9enh2cCfaUXg3LPdjtpmBDu"
-MOVE_FEE_BASE         = 50_000_000      // 0.05 XNT
-ROUND_DURATION        = 30 days
-LOCK_PERIOD           = 10 minutes
-MAX_PLANETS_PER_PLAYER = 50
-UNIVERSE_SIZE         = 1_000_000
+ENTRY_FEE_LAMPORTS        = 10_000_000_000  // 10 XNT
+HOUSE_PCT                 = 60
+PRIZE_PCT                 = 40
+TREASURY                  = "TiPy76viRMRTcKsZMfNp9enh2cCfaUXg3LPdjtpmBDu"
+MOVE_FEE_BASE             = 50_000_000      // 0.05 XNT
+ROUND_DURATION            = 30 days
+LOCK_PERIOD               = 10 minutes
+MAX_PLANETS_PER_PLAYER    = 50
+UNIVERSE_SIZE             = 1_000_000
+
+// Stealth Mode
+STEALTH_DURATION_SECONDS  = 172_800        // 48 hours
+STEALTH_MOVE_MULTIPLIER   = 15             // 1.5× fee during dark (×10 basis)
 ```
 
 ---

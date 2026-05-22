@@ -18,6 +18,16 @@ pub const UNIVERSE_SIZE: u64 = 1_000_000;
 pub const PERMADATA_PROGRAM: &str = "ECgaMEwH4KLSz3awDo1vz84mSrx5n6h1ZCrbmunB5UxB";
 pub const MAX_ARRIVAL_WINDOW_SECONDS: i64 = 7 * 24 * 60 * 60; // 7 days
 
+// ─── Stealth Mode Constants ───────────────────────────────────────────────────
+
+pub const STEALTH_DURATION_SECONDS: i64 = 48 * 60 * 60; // 48 hours
+pub const LIGHT_PERIOD_1_SECONDS: i64 = 3 * 24 * 60 * 60;  // 3 days
+pub const LIGHT_PERIOD_2_SECONDS: i64 = 3 * 24 * 60 * 60;
+pub const LIGHT_PERIOD_3_SECONDS: i64 = 3 * 24 * 60 * 60;
+pub const LIGHT_PERIOD_4_SECONDS: i64 = 3 * 24 * 60 * 60;
+pub const LIGHT_PERIOD_FINAL_SECONDS: i64 = 7 * 24 * 60 * 60; // 7 days
+pub const STEALTH_MOVE_MULTIPLIER: u64 = 15; // 1.5x move fees during dark (x10 = basis)
+
 // Base population / silver values per planet level
 pub const BASE_POPULATION_CAP: u64 = 1_000;
 pub const BASE_DEFENSE: u64 = 100;
@@ -67,6 +77,14 @@ pub enum DFError {
     InvalidReveal,
     #[msg("Arrival time out of valid range")]
     ArrivalTimeInvalid,
+    #[msg("Move hash is required during stealth mode")]
+    MoveHashRequired,
+    #[msg("Final reveal has not been triggered yet")]
+    FinalRevealNotTriggered,
+    #[msg("Too early to trigger final reveal (day 29 not reached)")]
+    TooEarlyForReveal,
+    #[msg("Final reveal already triggered")]
+    FinalRevealAlreadyTriggered,
 }
 
 // ─── Helper Functions ─────────────────────────────────────────────────────────
@@ -101,6 +119,27 @@ pub fn distance_squared(x1: u64, y1: u64, x2: u64, y2: u64) -> u64 {
     dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
 }
 
+/// Returns true if the given timestamp falls within a DARK (stealth) period
+/// Dark periods: days 3-5, 8-10, 13-15, 18-20, 27-29 (relative to round start)
+pub fn is_stealth_mode(round_start: i64, now: i64) -> bool {
+    let elapsed = now - round_start;
+    if elapsed < 0 {
+        return false;
+    }
+    let day = elapsed / 86400;
+    matches!(day, 3..=4 | 8..=9 | 13..=14 | 18..=19 | 27..=28)
+}
+
+/// Returns true if we are in the FINAL dark period (days 27-29)
+pub fn is_final_stealth(round_start: i64, now: i64) -> bool {
+    let elapsed = now - round_start;
+    if elapsed < 0 {
+        return false;
+    }
+    let day = elapsed / 86400;
+    matches!(day, 27..=28)
+}
+
 /// Integer sqrt (floor)
 pub fn isqrt(n: u64) -> u64 {
     if n == 0 {
@@ -129,11 +168,16 @@ pub struct RoundState {
     pub move_fees_collected: u64,
     pub is_active: bool,
     pub is_finalized: bool,
+    pub stealth_mode_active: bool,
+    pub final_stealth_triggered: bool,
     pub bump: u8,
 }
 
 impl RoundState {
-    pub const LEN: usize = 8 + 8 + 32 + 8 + 8 + 4 + 8 + 8 + 8 + 1 + 1 + 1;
+    // 8 disc + 8 round_id + 32 admin + 8 start_time + 8 end_time + 4 total_entries
+    // + 8 prize_pool + 8 house_collected + 8 move_fees_collected
+    // + 1 is_active + 1 is_finalized + 1 stealth_mode_active + 1 final_stealth_triggered + 1 bump
+    pub const LEN: usize = 8 + 8 + 32 + 8 + 8 + 4 + 8 + 8 + 8 + 1 + 1 + 1 + 1 + 1;
 }
 
 #[account]
@@ -464,6 +508,32 @@ pub struct UpgradePlanet<'info> {
 }
 
 #[derive(Accounts)]
+pub struct ToggleStealthMode<'info> {
+    #[account(mut)]
+    pub caller: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"round", round_state.round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+}
+
+#[derive(Accounts)]
+pub struct TriggerFinalReveal<'info> {
+    #[account(mut)]
+    pub caller: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"round", round_state.round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+}
+
+#[derive(Accounts)]
 pub struct FinalizeRound<'info> {
     #[account(mut)]
     pub admin: Signer<'info>,
@@ -527,6 +597,8 @@ pub mod darkforest_x1 {
         round.move_fees_collected = 0;
         round.is_active = true;
         round.is_finalized = false;
+        round.stealth_mode_active = false;
+        round.final_stealth_triggered = false;
         round.bump = ctx.bumps.round_state;
 
         msg!("Round {} initialized. Ends: {}", round_id, round.end_time);
@@ -705,7 +777,20 @@ pub mod darkforest_x1 {
         let pop_to_send = ctx.accounts.from_planet.population * population_pct as u64 / 100;
         require!(pop_to_send > 0, DFError::InsufficientPopulation);
 
-        let move_fee = calculate_move_fee(ctx.accounts.player_state.moves_this_round);
+        // During stealth mode, move_hash must be non-zero (all-zeros = no commitment)
+        let stealth_active = ctx.accounts.round_state.stealth_mode_active;
+        if stealth_active {
+            let zero_hash = [0u8; 32];
+            require!(move_hash != zero_hash, DFError::MoveHashRequired);
+        }
+
+        let base_fee = calculate_move_fee(ctx.accounts.player_state.moves_this_round);
+        // Apply 1.5x multiplier during stealth mode (STEALTH_MOVE_MULTIPLIER = 15, basis = 10)
+        let move_fee = if stealth_active {
+            base_fee * STEALTH_MOVE_MULTIPLIER / 10
+        } else {
+            base_fee
+        };
 
         // Charge move fee
         system_program::transfer(
@@ -742,7 +827,71 @@ pub mod darkforest_x1 {
 
         msg!("Fleet launched: {} pop from planet {}, hidden destination, arrives at {}",
             pop_to_send, from_planet_id, arrival_time);
+        msg!("Stealth mode active: {}. Move fee: {} lamports", stealth_active, move_fee);
         msg!("PermaData move record hash: {:?}", move_hash);
+        Ok(())
+    }
+
+    /// Anyone can call this to sync the on-chain stealth flag with the current time
+    /// Reads the clock, evaluates is_stealth_mode(), and updates round_state.stealth_mode_active
+    pub fn toggle_stealth_mode(ctx: Context<ToggleStealthMode>) -> Result<()> {
+        let round = &mut ctx.accounts.round_state;
+        require!(round.is_active, DFError::RoundNotActive);
+
+        let clock = Clock::get()?;
+        let now = clock.unix_timestamp;
+        let was_dark = round.stealth_mode_active;
+        let is_dark = is_stealth_mode(round.start_time, now);
+
+        round.stealth_mode_active = is_dark;
+
+        emit!(StealthModeChanged {
+            round_id: round.round_id,
+            is_dark,
+            timestamp: now,
+        });
+
+        if was_dark != is_dark {
+            if is_dark {
+                msg!("Round {} entered DARK (stealth) period at {}", round.round_id, now);
+            } else {
+                msg!("Round {} returned to LIGHT period at {}", round.round_id, now);
+            }
+        } else {
+            msg!("Round {} stealth mode unchanged: dark={}", round.round_id, is_dark);
+        }
+
+        Ok(())
+    }
+
+    /// Trigger the Final Reveal — can only be called after day 29 (final dark ends)
+    /// Sets final_stealth_triggered = true and deactivates the round
+    /// All unrevealed fleets are effectively destroyed (auto-handled on resolve/reveal calls)
+    pub fn trigger_final_reveal(ctx: Context<TriggerFinalReveal>) -> Result<()> {
+        let round = &mut ctx.accounts.round_state;
+        require!(round.is_active, DFError::RoundNotActive);
+        require!(!round.final_stealth_triggered, DFError::FinalRevealAlreadyTriggered);
+
+        let clock = Clock::get()?;
+        let elapsed = clock.unix_timestamp - round.start_time;
+        // Day 29 ends at elapsed >= 29 * 86400
+        require!(elapsed >= 29 * 86400, DFError::TooEarlyForReveal);
+
+        round.final_stealth_triggered = true;
+        round.is_active = false;
+        round.stealth_mode_active = false;
+
+        let total_players = round.total_entries;
+
+        emit!(FinalReveal {
+            round_id: round.round_id,
+            timestamp: clock.unix_timestamp,
+            total_players,
+        });
+
+        msg!("Round {} FINAL REVEAL triggered at {}. {} players. All unrevealed fleets destroyed.",
+            round.round_id, clock.unix_timestamp, total_players);
+        msg!("Call finalize_round to calculate scores and open prize claims.");
         Ok(())
     }
 
@@ -934,7 +1083,7 @@ pub mod darkforest_x1 {
         Ok(())
     }
 
-    /// Admin finalizes the round after end_time
+    /// Admin finalizes the round after final reveal has been triggered
     pub fn finalize_round(ctx: Context<FinalizeRound>) -> Result<()> {
         let round = &mut ctx.accounts.round_state;
         require!(
@@ -942,8 +1091,8 @@ pub mod darkforest_x1 {
             DFError::Unauthorized
         );
 
-        let clock = Clock::get()?;
-        require!(clock.unix_timestamp >= round.end_time, DFError::RoundNotEnded);
+        // Final reveal must have been triggered before finalization is allowed
+        require!(round.final_stealth_triggered, DFError::FinalRevealNotTriggered);
         require!(!round.is_finalized, DFError::AlreadyFinalized);
 
         round.is_active = false;
@@ -1002,4 +1151,20 @@ pub mod darkforest_x1 {
             ctx.accounts.player.key(), rank, prize_amount);
         Ok(())
     }
+}
+
+// ─── Events ───────────────────────────────────────────────────────────────────
+
+#[event]
+pub struct StealthModeChanged {
+    pub round_id: u64,
+    pub is_dark: bool,
+    pub timestamp: i64,
+}
+
+#[event]
+pub struct FinalReveal {
+    pub round_id: u64,
+    pub timestamp: i64,
+    pub total_players: u32,
 }
