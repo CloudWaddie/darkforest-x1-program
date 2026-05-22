@@ -174,6 +174,8 @@ pub struct RoundState {
     pub stealth_mode_active: bool,
     pub final_stealth_triggered: bool,
     pub entry_deadline: i64, // start_time + 7 days
+    pub fog_end_time: i64,   // when forced fog reveal becomes permissionless
+    pub game_pubkey: [u8; 32], // x25519 public key for encrypting fleet destinations
     pub bump: u8,
 }
 
@@ -181,8 +183,8 @@ impl RoundState {
     // 8 disc + 8 round_id + 32 admin + 8 start_time + 8 end_time + 4 total_entries
     // + 8 prize_pool + 8 house_collected + 8 move_fees_collected
     // + 1 is_active + 1 is_finalized + 1 stealth_mode_active + 1 final_stealth_triggered
-    // + 8 entry_deadline + 1 bump
-    pub const LEN: usize = 8 + 8 + 32 + 8 + 8 + 4 + 8 + 8 + 8 + 1 + 1 + 1 + 1 + 8 + 1;
+    // + 8 entry_deadline + 8 fog_end_time + 32 game_pubkey + 1 bump
+    pub const LEN: usize = 8 + 8 + 32 + 8 + 8 + 4 + 8 + 8 + 8 + 1 + 1 + 1 + 1 + 8 + 8 + 32 + 1;
 }
 
 #[account]
@@ -234,13 +236,24 @@ pub struct InFlightFleet {
     pub round_id: u64,
     pub move_hash: [u8; 32],  // SHA256 commitment: hash(to_planet_id || departure_time || owner)
     pub is_revealed: bool,
+    pub is_expired: bool,
+    pub revealed_to_planet_id: u64,
+    pub encrypted_destination: [u8; 32], // x25519 encrypted destination for admin decryption
     pub bump: u8,
 }
 
 impl InFlightFleet {
     // 8 disc + 8 fleet_id + 32 owner + 8 from_planet + 8 population
-    // + 8 departure_time + 8 arrival_time + 8 round_id + 32 move_hash + 1 is_revealed + 1 bump
-    pub const LEN: usize = 8 + 8 + 32 + 8 + 8 + 8 + 8 + 8 + 32 + 1 + 1;
+    // + 8 departure_time + 8 arrival_time + 8 round_id + 32 move_hash
+    // + 1 is_revealed + 1 is_expired + 8 revealed_to_planet_id + 32 encrypted_destination + 1 bump
+    pub const LEN: usize = 8 + 8 + 32 + 8 + 8 + 8 + 8 + 8 + 32 + 1 + 1 + 8 + 32 + 1;
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+pub struct FogReveal {
+    pub fleet_departure_time: i64,
+    pub fleet_owner: Pubkey,
+    pub to_planet_id: u64,
 }
 
 // ─── Context Structs ──────────────────────────────────────────────────────────
@@ -346,7 +359,7 @@ pub struct InitializePlanet<'info> {
 }
 
 #[derive(Accounts)]
-#[instruction(from_planet_id: u64, population_pct: u8, move_hash: [u8; 32], arrival_time: i64)]
+#[instruction(from_planet_id: u64, population_pct: u8, move_hash: [u8; 32], arrival_time: i64, encrypted_destination: [u8; 32])]
 pub struct LaunchFleet<'info> {
     #[account(mut)]
     pub player: Signer<'info>,
@@ -581,6 +594,34 @@ pub struct ClaimPrize<'info> {
     pub system_program: Program<'info, System>,
 }
 
+#[derive(Accounts)]
+pub struct RevealFogBatch<'info> {
+    #[account(mut)]
+    pub caller: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"round", round_state.round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+    // remaining_accounts: groups of 3 per FogReveal — [fleet, to_planet, attacker_player]
+}
+
+#[derive(Accounts)]
+pub struct ExpireGhostFleets<'info> {
+    #[account(mut)]
+    pub caller: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"round", round_state.round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+    // remaining_accounts: pairs of 2 per fleet_key — [fleet, fleet.owner]
+}
+
 // ─── Program ──────────────────────────────────────────────────────────────────
 
 #[program]
@@ -588,7 +629,11 @@ pub mod darkforest_x1 {
     use super::*;
 
     /// Admin creates a new round
-    pub fn initialize_round(ctx: Context<InitializeRound>, round_id: u64) -> Result<()> {
+    pub fn initialize_round(
+        ctx: Context<InitializeRound>,
+        round_id: u64,
+        game_pubkey: [u8; 32],
+    ) -> Result<()> {
         let round = &mut ctx.accounts.round_state;
         let clock = Clock::get()?;
 
@@ -605,6 +650,9 @@ pub mod darkforest_x1 {
         round.stealth_mode_active = false;
         round.final_stealth_triggered = false;
         round.entry_deadline = clock.unix_timestamp + ENTRY_WINDOW_SECONDS;
+        // Fog ends when the final stealth period ends (day 29) — after that anyone may force reveals
+        round.fog_end_time = clock.unix_timestamp + 29 * 86400;
+        round.game_pubkey = game_pubkey;
         round.bump = ctx.bumps.round_state;
 
         msg!("Round {} initialized. Ends: {}", round_id, round.end_time);
@@ -754,6 +802,7 @@ pub mod darkforest_x1 {
         population_pct: u8,
         move_hash: [u8; 32],
         arrival_time: i64,
+        encrypted_destination: [u8; 32],
     ) -> Result<()> {
         require!(population_pct > 0 && population_pct <= 100, DFError::InvalidPopulationPct);
 
@@ -836,6 +885,9 @@ pub mod darkforest_x1 {
         fleet.round_id = round_id;
         fleet.move_hash = move_hash;
         fleet.is_revealed = false;
+        fleet.is_expired = false;
+        fleet.revealed_to_planet_id = 0;
+        fleet.encrypted_destination = encrypted_destination;
         fleet.bump = ctx.bumps.fleet;
 
         msg!("Fleet launched: {} pop from planet {}, hidden destination, arrives at {}",
@@ -1160,8 +1212,275 @@ pub mod darkforest_x1 {
 
         player.has_claimed = true;
 
-        msg!("Player {} claimed rank {} prize: {} lamports", 
+        msg!("Player {} claimed rank {} prize: {} lamports",
             ctx.accounts.player.key(), rank, prize_amount);
+        Ok(())
+    }
+
+    /// Forced fog-reveal batch — admin can run at any time; anyone may run after fog_end_time.
+    /// For each FogReveal entry, the caller must pass 3 remaining_accounts in order:
+    ///   [fleet PDA, to_planet PDA, attacker_player PDA]
+    /// Fleets that mismatch the hash, are already revealed, or already expired are skipped.
+    pub fn reveal_fog_batch(
+        ctx: Context<RevealFogBatch>,
+        reveals: Vec<FogReveal>,
+    ) -> Result<()> {
+        let round_admin = ctx.accounts.round_state.admin;
+        let fog_end_time = ctx.accounts.round_state.fog_end_time;
+        let round_id = ctx.accounts.round_state.round_id;
+
+        let clock = Clock::get()?;
+        let now = clock.unix_timestamp;
+        let is_admin = ctx.accounts.caller.key() == round_admin;
+        require!(is_admin || now >= fog_end_time, DFError::Unauthorized);
+
+        let round_id_bytes = round_id.to_le_bytes();
+        let program_id = ctx.program_id;
+        let remaining = ctx.remaining_accounts;
+        let mut successful: u64 = 0;
+
+        for (i, reveal) in reveals.iter().enumerate() {
+            let base = i.checked_mul(3).unwrap();
+            if base + 2 >= remaining.len() {
+                msg!("Insufficient remaining accounts for reveal index {}", i);
+                break;
+            }
+            let fleet_ai = &remaining[base];
+            let planet_ai = &remaining[base + 1];
+            let player_ai = &remaining[base + 2];
+
+            // Verify fleet PDA derives from the claimed (owner, departure_time)
+            let dep_bytes = reveal.fleet_departure_time.to_le_bytes();
+            let (expected_fleet_pda, _bump) = Pubkey::find_program_address(
+                &[
+                    b"fleet",
+                    round_id_bytes.as_ref(),
+                    reveal.fleet_owner.as_ref(),
+                    dep_bytes.as_ref(),
+                ],
+                program_id,
+            );
+            if expected_fleet_pda != *fleet_ai.key {
+                msg!("Fleet PDA mismatch at reveal {}", i);
+                continue;
+            }
+
+            // Deserialize fleet
+            let mut fleet: InFlightFleet = {
+                let data = fleet_ai.try_borrow_data()?;
+                match InFlightFleet::try_deserialize(&mut &data[..]) {
+                    Ok(f) => f,
+                    Err(_) => {
+                        msg!("Failed to deserialize fleet at reveal {}", i);
+                        continue;
+                    }
+                }
+            };
+
+            if fleet.is_revealed || fleet.is_expired {
+                continue;
+            }
+
+            // Hash check: sha256(to_planet_id || departure_time || owner)
+            let expected_hash = anchor_lang::solana_program::hash::hashv(&[
+                &reveal.to_planet_id.to_le_bytes(),
+                &fleet.departure_time.to_le_bytes(),
+                fleet.owner.as_ref(),
+            ]);
+            if expected_hash.to_bytes() != fleet.move_hash {
+                msg!("Hash mismatch for reveal {}", i);
+                continue;
+            }
+
+            // Verify planet PDA matches the claimed to_planet_id
+            let planet_id_bytes = reveal.to_planet_id.to_le_bytes();
+            let (expected_planet_pda, _bump) = Pubkey::find_program_address(
+                &[b"planet", round_id_bytes.as_ref(), planet_id_bytes.as_ref()],
+                program_id,
+            );
+            if expected_planet_pda != *planet_ai.key {
+                msg!("Planet PDA mismatch at reveal {}", i);
+                continue;
+            }
+
+            // Verify attacker player PDA
+            let (expected_player_pda, _bump) = Pubkey::find_program_address(
+                &[b"player", round_id_bytes.as_ref(), fleet.owner.as_ref()],
+                program_id,
+            );
+            if expected_player_pda != *player_ai.key {
+                msg!("Player PDA mismatch at reveal {}", i);
+                continue;
+            }
+
+            // Deserialize planet & attacker player
+            let mut planet: PlanetState = {
+                let data = planet_ai.try_borrow_data()?;
+                match PlanetState::try_deserialize(&mut &data[..]) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        msg!("Failed to deserialize planet at reveal {}", i);
+                        continue;
+                    }
+                }
+            };
+            let mut attacker: PlayerState = {
+                let data = player_ai.try_borrow_data()?;
+                match PlayerState::try_deserialize(&mut &data[..]) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        msg!("Failed to deserialize player at reveal {}", i);
+                        continue;
+                    }
+                }
+            };
+
+            // Resolve combat (mirrors resolve_arrival logic)
+            let fleet_owner = fleet.owner;
+            let attacker_pop = fleet.population;
+            if planet.owner == fleet_owner {
+                planet.population = (planet.population + attacker_pop)
+                    .min(planet.population_cap);
+            } else {
+                let defense_factor = planet.defense;
+                let effective_defense = planet
+                    .population
+                    .saturating_mul(defense_factor)
+                    .saturating_div(100);
+                if attacker_pop > effective_defense {
+                    let remaining_attackers = attacker_pop - effective_defense;
+                    planet.owner = fleet_owner;
+                    planet.population = remaining_attackers.min(planet.population_cap);
+                    planet.last_updated = now;
+                    attacker.score = attacker
+                        .score
+                        .saturating_add(planet.level as u64 + 1);
+                } else if defense_factor > 0 {
+                    let remaining_defenders = effective_defense - attacker_pop;
+                    planet.population = (remaining_defenders * 100 / defense_factor)
+                        .min(planet.population_cap);
+                    planet.last_updated = now;
+                }
+            }
+
+            fleet.is_revealed = true;
+            fleet.revealed_to_planet_id = reveal.to_planet_id;
+
+            // Serialize back
+            {
+                let mut data = planet_ai.try_borrow_mut_data()?;
+                let mut writer: &mut [u8] = &mut data;
+                planet.try_serialize(&mut writer)?;
+            }
+            {
+                let mut data = player_ai.try_borrow_mut_data()?;
+                let mut writer: &mut [u8] = &mut data;
+                attacker.try_serialize(&mut writer)?;
+            }
+            {
+                let mut data = fleet_ai.try_borrow_mut_data()?;
+                let mut writer: &mut [u8] = &mut data;
+                fleet.try_serialize(&mut writer)?;
+            }
+
+            successful = successful.saturating_add(1);
+        }
+
+        emit!(FogBatchRevealed {
+            round_id,
+            reveals_processed: successful,
+            timestamp: now,
+        });
+
+        msg!("reveal_fog_batch: {} of {} processed", successful, reveals.len());
+        Ok(())
+    }
+
+    /// Admin-only: 24h after fog_end_time, sweep unrevealed fleets and refund rent to owners.
+    /// Ghost fleets do NOT resolve combat — they vanish.
+    /// remaining_accounts must be pairs [fleet PDA, fleet.owner SystemAccount] in fleet_keys order.
+    pub fn expire_ghost_fleets(
+        ctx: Context<ExpireGhostFleets>,
+        fleet_keys: Vec<Pubkey>,
+    ) -> Result<()> {
+        let round_admin = ctx.accounts.round_state.admin;
+        let fog_end_time = ctx.accounts.round_state.fog_end_time;
+        let round_id = ctx.accounts.round_state.round_id;
+        require!(ctx.accounts.caller.key() == round_admin, DFError::Unauthorized);
+
+        let clock = Clock::get()?;
+        let now = clock.unix_timestamp;
+        require!(now >= fog_end_time + 86400, DFError::Unauthorized);
+
+        let remaining = ctx.remaining_accounts;
+
+        for (i, fleet_key) in fleet_keys.iter().enumerate() {
+            let base = i.checked_mul(2).unwrap();
+            if base + 1 >= remaining.len() {
+                msg!("Insufficient remaining accounts for fleet index {}", i);
+                break;
+            }
+            let fleet_ai = &remaining[base];
+            let owner_ai = &remaining[base + 1];
+
+            if fleet_ai.key != fleet_key {
+                msg!("Fleet account key mismatch at index {}", i);
+                continue;
+            }
+
+            // Deserialize fleet
+            let mut fleet: InFlightFleet = {
+                let data = fleet_ai.try_borrow_data()?;
+                if data.len() < 8 {
+                    continue;
+                }
+                match InFlightFleet::try_deserialize(&mut &data[..]) {
+                    Ok(f) => f,
+                    Err(_) => continue,
+                }
+            };
+
+            if fleet.is_revealed || fleet.is_expired {
+                continue;
+            }
+            if now < fleet.arrival_time {
+                continue;
+            }
+            if fleet.owner != *owner_ai.key {
+                msg!("Owner mismatch at fleet index {}", i);
+                continue;
+            }
+
+            fleet.is_expired = true;
+            // Write the flipped flag back before close (defensive)
+            {
+                let mut data = fleet_ai.try_borrow_mut_data()?;
+                let mut writer: &mut [u8] = &mut data;
+                fleet.try_serialize(&mut writer)?;
+            }
+
+            // Close the fleet PDA: drain lamports to owner, zero data
+            let lamports = fleet_ai.lamports();
+            **fleet_ai.try_borrow_mut_lamports()? = 0;
+            **owner_ai.try_borrow_mut_lamports()? = owner_ai
+                .lamports()
+                .checked_add(lamports)
+                .unwrap();
+            {
+                let mut data = fleet_ai.try_borrow_mut_data()?;
+                for byte in data.iter_mut() {
+                    *byte = 0;
+                }
+            }
+
+            emit!(FleetExpired {
+                fleet_id: *fleet_key,
+                owner: fleet.owner,
+                round_id,
+                timestamp: now,
+            });
+        }
+
         Ok(())
     }
 }
@@ -1180,4 +1499,19 @@ pub struct FinalReveal {
     pub round_id: u64,
     pub timestamp: i64,
     pub total_players: u32,
+}
+
+#[event]
+pub struct FogBatchRevealed {
+    pub round_id: u64,
+    pub reveals_processed: u64,
+    pub timestamp: i64,
+}
+
+#[event]
+pub struct FleetExpired {
+    pub fleet_id: Pubkey,
+    pub owner: Pubkey,
+    pub round_id: u64,
+    pub timestamp: i64,
 }
