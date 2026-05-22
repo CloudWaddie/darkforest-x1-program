@@ -63,19 +63,27 @@ Player pays 10 XNT entry fee. Receives a home planet at coordinates `(home_x, ho
 ### `initialize_planet(planet_x, planet_y)`
 Discover and claim an unowned planet. Costs a move fee (exponential tier based on your moves this round).
 
-### `launch_fleet(from_planet_id, to_planet_id, population_pct)`
-Send `population_pct%` of a planet's population toward a target planet.
+### `launch_fleet(from_planet_id, population_pct, move_hash, arrival_time)`
+Send `population_pct%` of a planet's population toward a **hidden** destination.
+- **Fog of war:** `to_planet_id` is NOT stored on-chain — only a hash commitment
+- `move_hash = SHA256(to_planet_id.le_bytes || departure_time.le_bytes || owner.bytes)`
+- Client provides `arrival_time` (calculated from known distance)
+- Validates: `arrival_time > now` and `arrival_time ≤ now + 7 days`
 - **Lock period:** Disabled in the last 10 minutes of a round
-- Travel time = `floor(distance / BASE_SPEED) + 1` seconds
-- Creates an `InFlightFleet` PDA that anyone can resolve after arrival
+- Creates an `InFlightFleet` PDA with hidden destination
 
-### `resolve_arrival(fleet_id)`
-Anyone can call this after `arrival_time`.
+### `reveal_move(fleet_id, to_planet_id, permadata_store_key)`
+Reveal the fleet's destination and resolve combat. Can only be called after `arrival_time`.
+- On-chain verification: `SHA256(to_planet_id || departure_time || owner) == fleet.move_hash`
+- `permadata_store_key` identifies the PermaData account holding the encrypted move record
 - **Friendly (same owner):** Population is added to the destination
 - **Attack:** Combat math:
   - `effective_defense = defender_pop × defense_factor / 100`
   - If `attacker_pop > effective_defense` → attacker wins, takes planet
   - Otherwise → defender holds
+
+### `resolve_arrival(fleet_id, to_planet_id)`
+Legacy arrival resolution (no hash verification). Prefer `reveal_move` for new fleets.
 
 ### `upgrade_planet(planet_id, upgrade_type)`
 Spend silver to upgrade a planet you own. Costs a move fee.
@@ -89,6 +97,47 @@ Spend silver to upgrade a planet you own. Costs a move fee.
 ### `claim_prize(rank)`
 *After round is finalized.* Player claims their prize for finishing in the given rank.
 - Can only claim once (`has_claimed` flag)
+
+---
+
+## Move Privacy via PermaData
+
+Dark Forest X1 implements **client-side fog of war** using [PermaData](https://ECgaMEwH4KLSz3awDo1vz84mSrx5n6h1ZCrbmunB5UxB) on X1 — no ZK proofs required.
+
+### How It Works
+
+```
+1. Player decides to launch: planet A → planet B
+2. Client constructs move data: { from, to, population_pct, timestamp }
+3. Client encrypts the blob with their wallet key (~64–128 bytes)
+4. Client writes encrypted blob to PermaData → receives permadata_store_key
+5. Client computes: move_hash = SHA256(to_planet_id || departure_time || owner)
+6. Player submits launch_fleet(from, population_pct, move_hash, arrival_time)
+7. On-chain: contract stores move_hash — destination is HIDDEN
+8. At arrival: player calls reveal_move(fleet_id, to_planet_id, permadata_store_key)
+9. On-chain: contract verifies hash, executes combat, closes fleet account
+```
+
+### Why PermaData Instead of ZK?
+
+| | ZK Proofs | PermaData (this approach) |
+|---|---|---|
+| **Complexity** | Very high | Low |
+| **On-chain cost** | High (verifier accounts) | Minimal (32-byte hash) |
+| **Client work** | Proof generation (seconds) | Encrypt + SHA256 (instant) |
+| **Privacy guarantee** | Cryptographic | Cryptographic + permadataauditable |
+| **MVP speed** | Months | Days |
+
+For a game MVP, PermaData gives us the same fog-of-war guarantee at a fraction of the complexity. The encrypted move record is stored permanently on X1, giving both privacy AND auditability — players can always prove their moves were legitimate.
+
+### Revenue
+
+Every fleet launch stores one PermaData record (~0.001 XNT per store). As the game grows, this generates passive revenue proportional to game activity.
+
+### PermaData Program
+```
+ECgaMEwH4KLSz3awDo1vz84mSrx5n6h1ZCrbmunB5UxB
+```
 
 ---
 

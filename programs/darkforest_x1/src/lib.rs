@@ -15,6 +15,8 @@ pub const ROUND_DURATION_SECONDS: i64 = 30 * 24 * 60 * 60; // 30 days
 pub const LOCK_PERIOD_SECONDS: i64 = 10 * 60; // 10 min before round end
 pub const MAX_PLANETS_PER_PLAYER: u8 = 50;
 pub const UNIVERSE_SIZE: u64 = 1_000_000;
+pub const PERMADATA_PROGRAM: &str = "ECgaMEwH4KLSz3awDo1vz84mSrx5n6h1ZCrbmunB5UxB";
+pub const MAX_ARRIVAL_WINDOW_SECONDS: i64 = 7 * 24 * 60 * 60; // 7 days
 
 // Base population / silver values per planet level
 pub const BASE_POPULATION_CAP: u64 = 1_000;
@@ -59,6 +61,12 @@ pub enum DFError {
     NotFleetOwner,
     #[msg("Round not finalized")]
     NotFinalized,
+    #[msg("Fleet already revealed")]
+    FleetAlreadyRevealed,
+    #[msg("Invalid reveal — hash mismatch")]
+    InvalidReveal,
+    #[msg("Arrival time out of valid range")]
+    ArrivalTimeInvalid,
 }
 
 // ─── Helper Functions ─────────────────────────────────────────────────────────
@@ -170,16 +178,20 @@ pub struct InFlightFleet {
     pub fleet_id: u64,
     pub owner: Pubkey,
     pub from_planet: u64,
-    pub to_planet: u64,
+    // to_planet intentionally omitted — destination hidden until reveal
     pub population: u64,
     pub departure_time: i64,
     pub arrival_time: i64,
     pub round_id: u64,
+    pub move_hash: [u8; 32],  // SHA256 commitment: hash(to_planet_id || departure_time || owner)
+    pub is_revealed: bool,
     pub bump: u8,
 }
 
 impl InFlightFleet {
-    pub const LEN: usize = 8 + 8 + 32 + 8 + 8 + 8 + 8 + 8 + 8 + 1;
+    // 8 disc + 8 fleet_id + 32 owner + 8 from_planet + 8 population
+    // + 8 departure_time + 8 arrival_time + 8 round_id + 32 move_hash + 1 is_revealed + 1 bump
+    pub const LEN: usize = 8 + 8 + 32 + 8 + 8 + 8 + 8 + 8 + 32 + 1 + 1;
 }
 
 // ─── Context Structs ──────────────────────────────────────────────────────────
@@ -285,7 +297,7 @@ pub struct InitializePlanet<'info> {
 }
 
 #[derive(Accounts)]
-#[instruction(from_planet_id: u64, to_planet_id: u64, population_pct: u8)]
+#[instruction(from_planet_id: u64, population_pct: u8, move_hash: [u8; 32], arrival_time: i64)]
 pub struct LaunchFleet<'info> {
     #[account(mut)]
     pub player: Signer<'info>,
@@ -310,12 +322,7 @@ pub struct LaunchFleet<'info> {
         bump = from_planet.bump
     )]
     pub from_planet: Account<'info, PlanetState>,
-
-    #[account(
-        seeds = [b"planet", round_state.round_id.to_le_bytes().as_ref(), to_planet_id.to_le_bytes().as_ref()],
-        bump = to_planet.bump
-    )]
-    pub to_planet: Account<'info, PlanetState>,
+    // NOTE: to_planet is NOT included — destination is hidden until reveal
 
     #[account(
         init,
@@ -334,7 +341,7 @@ pub struct LaunchFleet<'info> {
 }
 
 #[derive(Accounts)]
-#[instruction(fleet_id: u64)]
+#[instruction(fleet_id: u64, to_planet_id: u64)]
 pub struct ResolveArrival<'info> {
     #[account(mut)]
     pub caller: Signer<'info>,
@@ -356,7 +363,7 @@ pub struct ResolveArrival<'info> {
 
     #[account(
         mut,
-        seeds = [b"planet", round_state.round_id.to_le_bytes().as_ref(), fleet.to_planet.to_le_bytes().as_ref()],
+        seeds = [b"planet", round_state.round_id.to_le_bytes().as_ref(), to_planet_id.to_le_bytes().as_ref()],
         bump = to_planet.bump
     )]
     pub to_planet: Account<'info, PlanetState>,
@@ -371,6 +378,53 @@ pub struct ResolveArrival<'info> {
         bump = attacker_player.bump
     )]
     pub attacker_player: Account<'info, PlayerState>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(fleet_id: u64, to_planet_id: u64, permadata_store_key: Pubkey)]
+pub struct RevealMove<'info> {
+    #[account(mut)]
+    pub caller: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"round", round_state.round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+
+    #[account(
+        mut,
+        close = caller,
+        seeds = [b"fleet", fleet.round_id.to_le_bytes().as_ref(), fleet.owner.as_ref(), fleet.departure_time.to_le_bytes().as_ref()],
+        bump = fleet.bump
+    )]
+    pub fleet: Account<'info, InFlightFleet>,
+
+    #[account(
+        mut,
+        seeds = [b"planet", round_state.round_id.to_le_bytes().as_ref(), to_planet_id.to_le_bytes().as_ref()],
+        bump = to_planet.bump
+    )]
+    pub to_planet: Account<'info, PlanetState>,
+
+    /// CHECK: owner of fleet (to update player score)
+    #[account(mut)]
+    pub fleet_owner: AccountInfo<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"player", round_state.round_id.to_le_bytes().as_ref(), fleet.owner.as_ref()],
+        bump = attacker_player.bump
+    )]
+    pub attacker_player: Account<'info, PlayerState>,
+
+    /// CHECK: PermaData store account — holds the encrypted move record
+    /// Address = permadata_store_key arg; verified off-chain / by client
+    #[account(address = permadata_store_key)]
+    pub permadata_store: AccountInfo<'info>,
 
     pub system_program: Program<'info, System>,
 }
@@ -606,12 +660,15 @@ pub mod darkforest_x1 {
         Ok(())
     }
 
-    /// Launch a fleet from one planet to another
+    /// Launch a fleet from one planet toward a hidden destination
+    /// Destination is committed via move_hash (fog of war — no ZK needed)
+    /// move_hash = SHA256(to_planet_id.le_bytes || departure_time.le_bytes || owner.bytes)
     pub fn launch_fleet(
         ctx: Context<LaunchFleet>,
         from_planet_id: u64,
-        to_planet_id: u64,
         population_pct: u8,
+        move_hash: [u8; 32],
+        arrival_time: i64,
     ) -> Result<()> {
         require!(population_pct > 0 && population_pct <= 100, DFError::InvalidPopulationPct);
 
@@ -626,6 +683,16 @@ pub mod darkforest_x1 {
         require!(
             clock.unix_timestamp <= round_end_time - LOCK_PERIOD_SECONDS,
             DFError::RoundLocked
+        );
+
+        // Validate arrival_time: must be in the future and within 7 days
+        require!(
+            arrival_time > clock.unix_timestamp,
+            DFError::ArrivalTimeInvalid
+        );
+        require!(
+            arrival_time <= clock.unix_timestamp + MAX_ARRIVAL_WINDOW_SECONDS,
+            DFError::ArrivalTimeInvalid
         );
 
         // Verify ownership
@@ -652,16 +719,6 @@ pub mod darkforest_x1 {
             move_fee,
         )?;
 
-        // Calculate travel time based on distance
-        let dist = isqrt(distance_squared(
-            ctx.accounts.from_planet.coord_x,
-            ctx.accounts.from_planet.coord_y,
-            ctx.accounts.to_planet.coord_x,
-            ctx.accounts.to_planet.coord_y,
-        ));
-        let travel_time = (dist / BASE_SPEED + 1) as i64; // at least 1 second
-        let arrival_time = clock.unix_timestamp + travel_time;
-
         // Deduct population from source
         ctx.accounts.from_planet.population -= pop_to_send;
         ctx.accounts.round_state.move_fees_collected += move_fee;
@@ -670,25 +727,27 @@ pub mod darkforest_x1 {
         let player = &mut ctx.accounts.player_state;
         player.moves_this_round += 1;
 
-        // Create fleet
+        // Create fleet — destination hidden via move_hash commitment
         let fleet = &mut ctx.accounts.fleet;
-        fleet.fleet_id = clock.unix_timestamp as u64; // use timestamp as fleet ID
+        fleet.fleet_id = clock.unix_timestamp as u64;
         fleet.owner = ctx.accounts.player.key();
         fleet.from_planet = from_planet_id;
-        fleet.to_planet = to_planet_id;
         fleet.population = pop_to_send;
         fleet.departure_time = clock.unix_timestamp;
         fleet.arrival_time = arrival_time;
         fleet.round_id = round_id;
+        fleet.move_hash = move_hash;
+        fleet.is_revealed = false;
         fleet.bump = ctx.bumps.fleet;
 
-        msg!("Fleet launched: {} pop from {} to {}, arrives at {}", 
-            pop_to_send, from_planet_id, to_planet_id, arrival_time);
+        msg!("Fleet launched: {} pop from planet {}, hidden destination, arrives at {}",
+            pop_to_send, from_planet_id, arrival_time);
+        msg!("PermaData move record hash: {:?}", move_hash);
         Ok(())
     }
 
-    /// Resolve a fleet arrival — anyone can call after arrival_time
-    pub fn resolve_arrival(ctx: Context<ResolveArrival>, _fleet_id: u64) -> Result<()> {
+    /// Resolve a fleet arrival (legacy — use reveal_move for fog-of-war fleets)
+    pub fn resolve_arrival(ctx: Context<ResolveArrival>, _fleet_id: u64, _to_planet_id: u64) -> Result<()> {
         let clock = Clock::get()?;
         require!(
             clock.unix_timestamp >= ctx.accounts.fleet.arrival_time,
@@ -740,6 +799,82 @@ pub mod darkforest_x1 {
         }
 
         // Fleet account is closed by Anchor (close = caller) — rent returned to caller
+        Ok(())
+    }
+
+    /// Reveal the destination of a hidden fleet and resolve combat
+    /// Called by fleet owner (or anyone) after arrival_time
+    /// Verifies move_hash commitment to prove the revealed to_planet_id is correct
+    ///
+    /// Commitment scheme (client must match):
+    ///   move_hash = SHA256(to_planet_id.le_bytes || departure_time.le_bytes || owner.bytes)
+    pub fn reveal_move(
+        ctx: Context<RevealMove>,
+        _fleet_id: u64,
+        to_planet_id: u64,
+        _permadata_store_key: Pubkey,
+    ) -> Result<()> {
+        let clock = Clock::get()?;
+
+        require!(
+            clock.unix_timestamp >= ctx.accounts.fleet.arrival_time,
+            DFError::FleetNotArrived
+        );
+        require!(!ctx.accounts.fleet.is_revealed, DFError::FleetAlreadyRevealed);
+
+        // Verify the reveal commitment:
+        // Client computed move_hash = SHA256(to_planet_id || departure_time || owner)
+        let expected_hash = anchor_lang::solana_program::hash::hashv(&[
+            &to_planet_id.to_le_bytes(),
+            &ctx.accounts.fleet.departure_time.to_le_bytes(),
+            ctx.accounts.fleet.owner.as_ref(),
+        ]);
+        require!(
+            expected_hash.to_bytes() == ctx.accounts.fleet.move_hash,
+            DFError::InvalidReveal
+        );
+
+        let fleet_owner = ctx.accounts.fleet.owner;
+        let attacker_pop = ctx.accounts.fleet.population;
+        let target_planet = &mut ctx.accounts.to_planet;
+        let attacker_player = &mut ctx.accounts.attacker_player;
+
+        if target_planet.owner == fleet_owner {
+            // Friendly reinforcement — add population
+            target_planet.population = (target_planet.population + attacker_pop)
+                .min(target_planet.population_cap);
+            msg!("Reinforced planet {} with {} pop", target_planet.planet_id, attacker_pop);
+        } else {
+            // Combat: attacker vs defender * defense factor
+            let defense_factor = target_planet.defense;
+            let effective_defense = target_planet.population
+                .saturating_mul(defense_factor)
+                .saturating_div(100);
+
+            if attacker_pop > effective_defense {
+                let remaining_attackers = attacker_pop - effective_defense;
+                target_planet.owner = fleet_owner;
+                target_planet.population = remaining_attackers.min(target_planet.population_cap);
+                target_planet.last_updated = clock.unix_timestamp;
+
+                attacker_player.score = attacker_player.score
+                    .saturating_add(target_planet.level as u64 + 1);
+
+                msg!("Planet {} captured via PermaData reveal! {} remaining pop",
+                    target_planet.planet_id, remaining_attackers);
+            } else {
+                let remaining_defenders = effective_defense - attacker_pop;
+                target_planet.population = (remaining_defenders * 100 / defense_factor)
+                    .min(target_planet.population_cap);
+                target_planet.last_updated = clock.unix_timestamp;
+
+                msg!("Planet {} defended via PermaData reveal! {} remaining pop",
+                    target_planet.planet_id, target_planet.population);
+            }
+        }
+
+        // Mark fleet revealed (account closed by Anchor — rent returned to caller)
+        ctx.accounts.fleet.is_revealed = true;
         Ok(())
     }
 
