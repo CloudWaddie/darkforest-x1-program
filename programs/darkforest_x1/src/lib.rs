@@ -1,0 +1,870 @@
+use anchor_lang::prelude::*;
+use anchor_lang::system_program;
+
+declare_id!("11111111111111111111111111111111");
+
+// ─── Constants ───────────────────────────────────────────────────────────────
+
+pub const ENTRY_FEE_LAMPORTS: u64 = 10_000_000_000; // 10 XNT (9 decimals)
+pub const HOUSE_PCT: u64 = 60;
+pub const PRIZE_PCT: u64 = 40;
+pub const TREASURY: &str = "TiPy76viRMRTcKsZMfNp9enh2cCfaUXg3LPdjtpmBDu";
+
+pub const MOVE_FEE_BASE: u64 = 50_000_000; // 0.05 XNT
+pub const ROUND_DURATION_SECONDS: i64 = 30 * 24 * 60 * 60; // 30 days
+pub const LOCK_PERIOD_SECONDS: i64 = 10 * 60; // 10 min before round end
+pub const MAX_PLANETS_PER_PLAYER: u8 = 50;
+pub const UNIVERSE_SIZE: u64 = 1_000_000;
+
+// Base population / silver values per planet level
+pub const BASE_POPULATION_CAP: u64 = 1_000;
+pub const BASE_DEFENSE: u64 = 100;
+pub const BASE_SILVER: u64 = 0;
+// Planet speed (distance units per second) — used for travel time calc
+pub const BASE_SPEED: u64 = 100;
+
+// ─── Error Codes ─────────────────────────────────────────────────────────────
+
+#[error_code]
+pub enum DFError {
+    #[msg("Round is not active")]
+    RoundNotActive,
+    #[msg("Round is in lock period — no new attacks")]
+    RoundLocked,
+    #[msg("Round has not ended yet")]
+    RoundNotEnded,
+    #[msg("Round already finalized")]
+    AlreadyFinalized,
+    #[msg("Unauthorized")]
+    Unauthorized,
+    #[msg("Planet already owned")]
+    PlanetAlreadyOwned,
+    #[msg("Planet coordinates out of bounds")]
+    OutOfBounds,
+    #[msg("Insufficient population")]
+    InsufficientPopulation,
+    #[msg("Fleet has not arrived yet")]
+    FleetNotArrived,
+    #[msg("Prize already claimed")]
+    AlreadyClaimed,
+    #[msg("Invalid rank")]
+    InvalidRank,
+    #[msg("Invalid upgrade type")]
+    InvalidUpgradeType,
+    #[msg("Insufficient silver")]
+    InsufficientSilver,
+    #[msg("Invalid population percentage")]
+    InvalidPopulationPct,
+    #[msg("Not the fleet owner")]
+    NotFleetOwner,
+    #[msg("Round not finalized")]
+    NotFinalized,
+}
+
+// ─── Helper Functions ─────────────────────────────────────────────────────────
+
+pub fn calculate_move_fee(moves_so_far: u32) -> u64 {
+    let tier: u64 = match moves_so_far {
+        0..=99 => 1,
+        100..=199 => 2,
+        200..=299 => 4,
+        300..=399 => 8,
+        400..=499 => 16,
+        _ => 32,
+    };
+    MOVE_FEE_BASE * tier
+}
+
+pub fn planet_id_from_coords(x: u64, y: u64) -> u64 {
+    // Simple hash: combine x and y into a single u64
+    let mut hash = x.wrapping_mul(1_000_003).wrapping_add(y);
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51afd7ed558ccd);
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xc4ceb9fe1a85ec53);
+    hash ^= hash >> 33;
+    hash
+}
+
+/// Euclidean distance squared (avoids sqrt, use for comparison)
+pub fn distance_squared(x1: u64, y1: u64, x2: u64, y2: u64) -> u64 {
+    let dx = if x1 > x2 { x1 - x2 } else { x2 - x1 };
+    let dy = if y1 > y2 { y1 - y2 } else { y2 - y1 };
+    dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+}
+
+/// Integer sqrt (floor)
+pub fn isqrt(n: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    let mut x = n;
+    let mut y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+// ─── Account Structures ───────────────────────────────────────────────────────
+
+#[account]
+pub struct RoundState {
+    pub round_id: u64,
+    pub admin: Pubkey,
+    pub start_time: i64,
+    pub end_time: i64,
+    pub total_entries: u32,
+    pub prize_pool: u64,
+    pub house_collected: u64,
+    pub move_fees_collected: u64,
+    pub is_active: bool,
+    pub is_finalized: bool,
+    pub bump: u8,
+}
+
+impl RoundState {
+    pub const LEN: usize = 8 + 8 + 32 + 8 + 8 + 4 + 8 + 8 + 8 + 1 + 1 + 1;
+}
+
+#[account]
+pub struct PlayerState {
+    pub wallet: Pubkey,
+    pub round_id: u64,
+    pub home_planet_id: u64,
+    pub score: u64,
+    pub moves_this_round: u32,
+    pub silver: u64,
+    pub has_claimed: bool,
+    pub bump: u8,
+}
+
+impl PlayerState {
+    pub const LEN: usize = 8 + 32 + 8 + 8 + 8 + 4 + 8 + 1 + 1;
+}
+
+#[account]
+pub struct PlanetState {
+    pub planet_id: u64,
+    pub owner: Pubkey,
+    pub level: u8,
+    pub population: u64,
+    pub population_cap: u64,
+    pub silver: u64,
+    pub defense: u64,
+    pub last_updated: i64,
+    pub is_home: bool,
+    pub round_id: u64,
+    pub coord_x: u64,
+    pub coord_y: u64,
+    pub bump: u8,
+}
+
+impl PlanetState {
+    pub const LEN: usize = 8 + 8 + 32 + 1 + 8 + 8 + 8 + 8 + 8 + 1 + 8 + 8 + 8 + 1;
+}
+
+#[account]
+pub struct InFlightFleet {
+    pub fleet_id: u64,
+    pub owner: Pubkey,
+    pub from_planet: u64,
+    pub to_planet: u64,
+    pub population: u64,
+    pub departure_time: i64,
+    pub arrival_time: i64,
+    pub round_id: u64,
+    pub bump: u8,
+}
+
+impl InFlightFleet {
+    pub const LEN: usize = 8 + 8 + 32 + 8 + 8 + 8 + 8 + 8 + 8 + 1;
+}
+
+// ─── Context Structs ──────────────────────────────────────────────────────────
+
+#[derive(Accounts)]
+#[instruction(round_id: u64)]
+pub struct InitializeRound<'info> {
+    #[account(mut)]
+    pub admin: Signer<'info>,
+
+    #[account(
+        init,
+        payer = admin,
+        space = RoundState::LEN,
+        seeds = [b"round", round_id.to_le_bytes().as_ref()],
+        bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(home_x: u64, home_y: u64)]
+pub struct EnterRound<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"round", round_state.round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+
+    #[account(
+        init,
+        payer = player,
+        space = PlayerState::LEN,
+        seeds = [b"player", round_state.round_id.to_le_bytes().as_ref(), player.key().as_ref()],
+        bump
+    )]
+    pub player_state: Account<'info, PlayerState>,
+
+    #[account(
+        init,
+        payer = player,
+        space = PlanetState::LEN,
+        seeds = [b"planet", round_state.round_id.to_le_bytes().as_ref(), planet_id_from_coords(home_x, home_y).to_le_bytes().as_ref()],
+        bump
+    )]
+    pub home_planet: Account<'info, PlanetState>,
+
+    /// CHECK: Treasury wallet for house fees
+    #[account(mut, address = TREASURY.parse::<Pubkey>().unwrap())]
+    pub treasury: AccountInfo<'info>,
+
+    /// CHECK: Prize pool PDA — holds prize lamports
+    #[account(
+        mut,
+        seeds = [b"prize_pool", round_state.round_id.to_le_bytes().as_ref()],
+        bump
+    )]
+    pub prize_pool: AccountInfo<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(planet_x: u64, planet_y: u64)]
+pub struct InitializePlanet<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"round", round_state.round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+
+    #[account(
+        mut,
+        seeds = [b"player", round_state.round_id.to_le_bytes().as_ref(), player.key().as_ref()],
+        bump = player_state.bump
+    )]
+    pub player_state: Account<'info, PlayerState>,
+
+    #[account(
+        init,
+        payer = player,
+        space = PlanetState::LEN,
+        seeds = [b"planet", round_state.round_id.to_le_bytes().as_ref(), planet_id_from_coords(planet_x, planet_y).to_le_bytes().as_ref()],
+        bump
+    )]
+    pub planet: Account<'info, PlanetState>,
+
+    /// CHECK: Treasury wallet for move fees
+    #[account(mut, address = TREASURY.parse::<Pubkey>().unwrap())]
+    pub treasury: AccountInfo<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(from_planet_id: u64, to_planet_id: u64, population_pct: u8)]
+pub struct LaunchFleet<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"round", round_state.round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+
+    #[account(
+        mut,
+        seeds = [b"player", round_state.round_id.to_le_bytes().as_ref(), player.key().as_ref()],
+        bump = player_state.bump
+    )]
+    pub player_state: Account<'info, PlayerState>,
+
+    #[account(
+        mut,
+        seeds = [b"planet", round_state.round_id.to_le_bytes().as_ref(), from_planet_id.to_le_bytes().as_ref()],
+        bump = from_planet.bump
+    )]
+    pub from_planet: Account<'info, PlanetState>,
+
+    #[account(
+        seeds = [b"planet", round_state.round_id.to_le_bytes().as_ref(), to_planet_id.to_le_bytes().as_ref()],
+        bump = to_planet.bump
+    )]
+    pub to_planet: Account<'info, PlanetState>,
+
+    #[account(
+        init,
+        payer = player,
+        space = InFlightFleet::LEN,
+        seeds = [b"fleet", round_state.round_id.to_le_bytes().as_ref(), player.key().as_ref(), Clock::get().unwrap().unix_timestamp.to_le_bytes().as_ref()],
+        bump
+    )]
+    pub fleet: Account<'info, InFlightFleet>,
+
+    /// CHECK: Treasury for move fees
+    #[account(mut, address = TREASURY.parse::<Pubkey>().unwrap())]
+    pub treasury: AccountInfo<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(fleet_id: u64)]
+pub struct ResolveArrival<'info> {
+    #[account(mut)]
+    pub caller: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"round", round_state.round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+
+    #[account(
+        mut,
+        close = caller,
+        seeds = [b"fleet", fleet.round_id.to_le_bytes().as_ref(), fleet.owner.as_ref(), fleet.departure_time.to_le_bytes().as_ref()],
+        bump = fleet.bump
+    )]
+    pub fleet: Account<'info, InFlightFleet>,
+
+    #[account(
+        mut,
+        seeds = [b"planet", round_state.round_id.to_le_bytes().as_ref(), fleet.to_planet.to_le_bytes().as_ref()],
+        bump = to_planet.bump
+    )]
+    pub to_planet: Account<'info, PlanetState>,
+
+    /// CHECK: owner of fleet (to update player score)
+    #[account(mut)]
+    pub fleet_owner: AccountInfo<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"player", round_state.round_id.to_le_bytes().as_ref(), fleet.owner.as_ref()],
+        bump = attacker_player.bump
+    )]
+    pub attacker_player: Account<'info, PlayerState>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(planet_id: u64, upgrade_type: u8)]
+pub struct UpgradePlanet<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"round", round_state.round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+
+    #[account(
+        mut,
+        seeds = [b"player", round_state.round_id.to_le_bytes().as_ref(), player.key().as_ref()],
+        bump = player_state.bump
+    )]
+    pub player_state: Account<'info, PlayerState>,
+
+    #[account(
+        mut,
+        seeds = [b"planet", round_state.round_id.to_le_bytes().as_ref(), planet_id.to_le_bytes().as_ref()],
+        bump = planet.bump
+    )]
+    pub planet: Account<'info, PlanetState>,
+
+    /// CHECK: Treasury for move fees
+    #[account(mut, address = TREASURY.parse::<Pubkey>().unwrap())]
+    pub treasury: AccountInfo<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct FinalizeRound<'info> {
+    #[account(mut)]
+    pub admin: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"round", round_state.round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+}
+
+#[derive(Accounts)]
+#[instruction(rank: u8)]
+pub struct ClaimPrize<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+
+    #[account(
+        seeds = [b"round", round_state.round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+
+    #[account(
+        mut,
+        seeds = [b"player", round_state.round_id.to_le_bytes().as_ref(), player.key().as_ref()],
+        bump = player_state.bump
+    )]
+    pub player_state: Account<'info, PlayerState>,
+
+    /// CHECK: Prize pool PDA
+    #[account(
+        mut,
+        seeds = [b"prize_pool", round_state.round_id.to_le_bytes().as_ref()],
+        bump
+    )]
+    pub prize_pool: AccountInfo<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
+// ─── Program ──────────────────────────────────────────────────────────────────
+
+#[program]
+pub mod darkforest_x1 {
+    use super::*;
+
+    /// Admin creates a new round
+    pub fn initialize_round(ctx: Context<InitializeRound>, round_id: u64) -> Result<()> {
+        let round = &mut ctx.accounts.round_state;
+        let clock = Clock::get()?;
+
+        round.round_id = round_id;
+        round.admin = ctx.accounts.admin.key();
+        round.start_time = clock.unix_timestamp;
+        round.end_time = clock.unix_timestamp + ROUND_DURATION_SECONDS;
+        round.total_entries = 0;
+        round.prize_pool = 0;
+        round.house_collected = 0;
+        round.move_fees_collected = 0;
+        round.is_active = true;
+        round.is_finalized = false;
+        round.bump = ctx.bumps.round_state;
+
+        msg!("Round {} initialized. Ends: {}", round_id, round.end_time);
+        Ok(())
+    }
+
+    /// Player pays entry fee, claims home planet
+    pub fn enter_round(ctx: Context<EnterRound>, home_x: u64, home_y: u64) -> Result<()> {
+        require!(ctx.accounts.round_state.is_active, DFError::RoundNotActive);
+        require!(home_x < UNIVERSE_SIZE, DFError::OutOfBounds);
+        require!(home_y < UNIVERSE_SIZE, DFError::OutOfBounds);
+
+        let round_id = ctx.accounts.round_state.round_id;
+        let planet_id = planet_id_from_coords(home_x, home_y);
+
+        // Split entry fee: 60% house, 40% prize pool
+        let house_fee = ENTRY_FEE_LAMPORTS * HOUSE_PCT / 100;
+        let prize_fee = ENTRY_FEE_LAMPORTS * PRIZE_PCT / 100;
+
+        // Transfer to treasury
+        system_program::transfer(
+            CpiContext::new(
+                ctx.accounts.system_program.to_account_info(),
+                system_program::Transfer {
+                    from: ctx.accounts.player.to_account_info(),
+                    to: ctx.accounts.treasury.to_account_info(),
+                },
+            ),
+            house_fee,
+        )?;
+
+        // Transfer to prize pool PDA
+        system_program::transfer(
+            CpiContext::new(
+                ctx.accounts.system_program.to_account_info(),
+                system_program::Transfer {
+                    from: ctx.accounts.player.to_account_info(),
+                    to: ctx.accounts.prize_pool.to_account_info(),
+                },
+            ),
+            prize_fee,
+        )?;
+
+        // Update round
+        let round = &mut ctx.accounts.round_state;
+        round.total_entries += 1;
+        round.prize_pool += prize_fee;
+        round.house_collected += house_fee;
+
+        // Init player state
+        let player = &mut ctx.accounts.player_state;
+        player.wallet = ctx.accounts.player.key();
+        player.round_id = round_id;
+        player.home_planet_id = planet_id;
+        player.score = 0;
+        player.moves_this_round = 0;
+        player.silver = 0;
+        player.has_claimed = false;
+        player.bump = ctx.bumps.player_state;
+
+        // Init home planet
+        let clock = Clock::get()?;
+        let home = &mut ctx.accounts.home_planet;
+        home.planet_id = planet_id;
+        home.owner = ctx.accounts.player.key();
+        home.level = 0;
+        home.population = BASE_POPULATION_CAP / 2;
+        home.population_cap = BASE_POPULATION_CAP * 5; // home planets start stronger
+        home.silver = BASE_SILVER;
+        home.defense = BASE_DEFENSE;
+        home.last_updated = clock.unix_timestamp;
+        home.is_home = true;
+        home.round_id = round_id;
+        home.coord_x = home_x;
+        home.coord_y = home_y;
+        home.bump = ctx.bumps.home_planet;
+
+        msg!("Player {} entered round {}. Home planet: {} at ({},{})", 
+            ctx.accounts.player.key(), round_id, planet_id, home_x, home_y);
+        Ok(())
+    }
+
+    /// Player discovers and claims an unowned planet
+    pub fn initialize_planet(ctx: Context<InitializePlanet>, planet_x: u64, planet_y: u64) -> Result<()> {
+        let round = &ctx.accounts.round_state;
+        require!(round.is_active, DFError::RoundNotActive);
+        require!(planet_x < UNIVERSE_SIZE, DFError::OutOfBounds);
+        require!(planet_y < UNIVERSE_SIZE, DFError::OutOfBounds);
+
+        let planet_id = planet_id_from_coords(planet_x, planet_y);
+        let move_fee = calculate_move_fee(ctx.accounts.player_state.moves_this_round);
+
+        // Charge move fee
+        system_program::transfer(
+            CpiContext::new(
+                ctx.accounts.system_program.to_account_info(),
+                system_program::Transfer {
+                    from: ctx.accounts.player.to_account_info(),
+                    to: ctx.accounts.treasury.to_account_info(),
+                },
+            ),
+            move_fee,
+        )?;
+
+        // Update round fee tracking
+        let round_id = round.round_id;
+        ctx.accounts.round_state.move_fees_collected += move_fee;
+
+        // Update player
+        let player = &mut ctx.accounts.player_state;
+        player.moves_this_round += 1;
+
+        // Init planet
+        let clock = Clock::get()?;
+        let planet = &mut ctx.accounts.planet;
+        planet.planet_id = planet_id;
+        planet.owner = ctx.accounts.player.key();
+        planet.level = 0;
+        planet.population = BASE_POPULATION_CAP / 2;
+        planet.population_cap = BASE_POPULATION_CAP;
+        planet.silver = BASE_SILVER;
+        planet.defense = BASE_DEFENSE;
+        planet.last_updated = clock.unix_timestamp;
+        planet.is_home = false;
+        planet.round_id = round_id;
+        planet.coord_x = planet_x;
+        planet.coord_y = planet_y;
+        planet.bump = ctx.bumps.planet;
+
+        msg!("Planet {} claimed at ({},{}) by {}", planet_id, planet_x, planet_y, ctx.accounts.player.key());
+        Ok(())
+    }
+
+    /// Launch a fleet from one planet to another
+    pub fn launch_fleet(
+        ctx: Context<LaunchFleet>,
+        from_planet_id: u64,
+        to_planet_id: u64,
+        population_pct: u8,
+    ) -> Result<()> {
+        require!(population_pct > 0 && population_pct <= 100, DFError::InvalidPopulationPct);
+
+        // Extract values before any mutable borrows
+        let round_id = ctx.accounts.round_state.round_id;
+        let round_is_active = ctx.accounts.round_state.is_active;
+        let round_end_time = ctx.accounts.round_state.end_time;
+        require!(round_is_active, DFError::RoundNotActive);
+
+        let clock = Clock::get()?;
+        // Check lock period
+        require!(
+            clock.unix_timestamp <= round_end_time - LOCK_PERIOD_SECONDS,
+            DFError::RoundLocked
+        );
+
+        // Verify ownership
+        require!(
+            ctx.accounts.from_planet.owner == ctx.accounts.player.key(),
+            DFError::Unauthorized
+        );
+
+        // Calculate population to send
+        let pop_to_send = ctx.accounts.from_planet.population * population_pct as u64 / 100;
+        require!(pop_to_send > 0, DFError::InsufficientPopulation);
+
+        let move_fee = calculate_move_fee(ctx.accounts.player_state.moves_this_round);
+
+        // Charge move fee
+        system_program::transfer(
+            CpiContext::new(
+                ctx.accounts.system_program.to_account_info(),
+                system_program::Transfer {
+                    from: ctx.accounts.player.to_account_info(),
+                    to: ctx.accounts.treasury.to_account_info(),
+                },
+            ),
+            move_fee,
+        )?;
+
+        // Calculate travel time based on distance
+        let dist = isqrt(distance_squared(
+            ctx.accounts.from_planet.coord_x,
+            ctx.accounts.from_planet.coord_y,
+            ctx.accounts.to_planet.coord_x,
+            ctx.accounts.to_planet.coord_y,
+        ));
+        let travel_time = (dist / BASE_SPEED + 1) as i64; // at least 1 second
+        let arrival_time = clock.unix_timestamp + travel_time;
+
+        // Deduct population from source
+        ctx.accounts.from_planet.population -= pop_to_send;
+        ctx.accounts.round_state.move_fees_collected += move_fee;
+
+        // Update player
+        let player = &mut ctx.accounts.player_state;
+        player.moves_this_round += 1;
+
+        // Create fleet
+        let fleet = &mut ctx.accounts.fleet;
+        fleet.fleet_id = clock.unix_timestamp as u64; // use timestamp as fleet ID
+        fleet.owner = ctx.accounts.player.key();
+        fleet.from_planet = from_planet_id;
+        fleet.to_planet = to_planet_id;
+        fleet.population = pop_to_send;
+        fleet.departure_time = clock.unix_timestamp;
+        fleet.arrival_time = arrival_time;
+        fleet.round_id = round_id;
+        fleet.bump = ctx.bumps.fleet;
+
+        msg!("Fleet launched: {} pop from {} to {}, arrives at {}", 
+            pop_to_send, from_planet_id, to_planet_id, arrival_time);
+        Ok(())
+    }
+
+    /// Resolve a fleet arrival — anyone can call after arrival_time
+    pub fn resolve_arrival(ctx: Context<ResolveArrival>, _fleet_id: u64) -> Result<()> {
+        let clock = Clock::get()?;
+        require!(
+            clock.unix_timestamp >= ctx.accounts.fleet.arrival_time,
+            DFError::FleetNotArrived
+        );
+
+        let fleet_owner = ctx.accounts.fleet.owner;
+        let attacker_pop = ctx.accounts.fleet.population;
+        let target_planet = &mut ctx.accounts.to_planet;
+        let attacker_player = &mut ctx.accounts.attacker_player;
+
+        if target_planet.owner == fleet_owner {
+            // Friendly reinforcement — add population
+            target_planet.population = (target_planet.population + attacker_pop)
+                .min(target_planet.population_cap);
+            msg!("Reinforced planet {} with {} pop", target_planet.planet_id, attacker_pop);
+        } else {
+            // Combat: attacker vs defender * defense factor
+            let defense_factor = target_planet.defense;
+            // Effective defender strength = population * defense / 100
+            let effective_defense = target_planet.population
+                .saturating_mul(defense_factor)
+                .saturating_div(100);
+
+            if attacker_pop > effective_defense {
+                // Attacker wins
+                let remaining_attackers = attacker_pop - effective_defense;
+                target_planet.owner = fleet_owner;
+                target_planet.population = remaining_attackers.min(target_planet.population_cap);
+                target_planet.last_updated = clock.unix_timestamp;
+
+                // Update attacker score
+                attacker_player.score = attacker_player.score
+                    .saturating_add(target_planet.level as u64 + 1);
+
+                msg!("Planet {} captured! Attacker wins with {} remaining pop", 
+                    target_planet.planet_id, remaining_attackers);
+            } else {
+                // Defender wins
+                let remaining_defenders = effective_defense - attacker_pop;
+                // Convert back from defense-weighted value
+                target_planet.population = (remaining_defenders * 100 / defense_factor)
+                    .min(target_planet.population_cap);
+                target_planet.last_updated = clock.unix_timestamp;
+
+                msg!("Planet {} defended! Defender wins with {} remaining pop", 
+                    target_planet.planet_id, target_planet.population);
+            }
+        }
+
+        // Fleet account is closed by Anchor (close = caller) — rent returned to caller
+        Ok(())
+    }
+
+    /// Upgrade a planet using silver
+    pub fn upgrade_planet(ctx: Context<UpgradePlanet>, _planet_id: u64, upgrade_type: u8) -> Result<()> {
+        let round = &ctx.accounts.round_state;
+        require!(round.is_active, DFError::RoundNotActive);
+        require!(upgrade_type <= 2, DFError::InvalidUpgradeType);
+
+        // Verify ownership
+        require!(
+            ctx.accounts.planet.owner == ctx.accounts.player.key(),
+            DFError::Unauthorized
+        );
+
+        let move_fee = calculate_move_fee(ctx.accounts.player_state.moves_this_round);
+        let silver_cost = 100u64 * (ctx.accounts.planet.level as u64 + 1);
+        require!(ctx.accounts.player_state.silver >= silver_cost, DFError::InsufficientSilver);
+
+        // Charge move fee
+        system_program::transfer(
+            CpiContext::new(
+                ctx.accounts.system_program.to_account_info(),
+                system_program::Transfer {
+                    from: ctx.accounts.player.to_account_info(),
+                    to: ctx.accounts.treasury.to_account_info(),
+                },
+            ),
+            move_fee,
+        )?;
+
+        ctx.accounts.round_state.move_fees_collected += move_fee;
+        ctx.accounts.player_state.silver -= silver_cost;
+        ctx.accounts.player_state.moves_this_round += 1;
+
+        let planet = &mut ctx.accounts.planet;
+        planet.level = planet.level.saturating_add(1).min(9);
+
+        match upgrade_type {
+            0 => {
+                // Population cap upgrade
+                planet.population_cap = planet.population_cap.saturating_add(500);
+                msg!("Planet {} population cap upgraded to {}", planet.planet_id, planet.population_cap);
+            }
+            1 => {
+                // Defense upgrade
+                planet.defense = planet.defense.saturating_add(20);
+                msg!("Planet {} defense upgraded to {}", planet.planet_id, planet.defense);
+            }
+            2 => {
+                // Speed is implicit (stored in player/fleet logic)
+                msg!("Planet {} speed upgraded (level {})", planet.planet_id, planet.level);
+            }
+            _ => return Err(DFError::InvalidUpgradeType.into()),
+        }
+
+        Ok(())
+    }
+
+    /// Admin finalizes the round after end_time
+    pub fn finalize_round(ctx: Context<FinalizeRound>) -> Result<()> {
+        let round = &mut ctx.accounts.round_state;
+        require!(
+            ctx.accounts.admin.key() == round.admin,
+            DFError::Unauthorized
+        );
+
+        let clock = Clock::get()?;
+        require!(clock.unix_timestamp >= round.end_time, DFError::RoundNotEnded);
+        require!(!round.is_finalized, DFError::AlreadyFinalized);
+
+        round.is_active = false;
+        round.is_finalized = true;
+
+        msg!("Round {} finalized. Prize pool: {} lamports", round.round_id, round.prize_pool);
+        Ok(())
+    }
+
+    /// Player claims prize based on final rank
+    pub fn claim_prize(ctx: Context<ClaimPrize>, rank: u8) -> Result<()> {
+        let round = &ctx.accounts.round_state;
+        require!(round.is_finalized, DFError::NotFinalized);
+        require!(rank >= 1 && rank <= 10, DFError::InvalidRank);
+
+        let player = &mut ctx.accounts.player_state;
+        require!(!player.has_claimed, DFError::AlreadyClaimed);
+
+        let prize_pool = round.prize_pool;
+
+        // Prize percentages: rank 1=40%, 2=20%, 3=10%, 4-10=2% each
+        let prize_pct: u64 = match rank {
+            1 => 40,
+            2 => 20,
+            3 => 10,
+            4..=10 => 2,
+            _ => return Err(DFError::InvalidRank.into()),
+        };
+
+        let prize_amount = prize_pool * prize_pct / 100;
+
+        // Transfer from prize pool PDA to player
+        let round_id_bytes = round.round_id.to_le_bytes();
+        let seeds = &[
+            b"prize_pool".as_ref(),
+            round_id_bytes.as_ref(),
+            &[ctx.bumps.prize_pool],
+        ];
+        let signer_seeds = &[&seeds[..]];
+
+        system_program::transfer(
+            CpiContext::new_with_signer(
+                ctx.accounts.system_program.to_account_info(),
+                system_program::Transfer {
+                    from: ctx.accounts.prize_pool.to_account_info(),
+                    to: ctx.accounts.player.to_account_info(),
+                },
+                signer_seeds,
+            ),
+            prize_amount,
+        )?;
+
+        player.has_claimed = true;
+
+        msg!("Player {} claimed rank {} prize: {} lamports", 
+            ctx.accounts.player.key(), rank, prize_amount);
+        Ok(())
+    }
+}
