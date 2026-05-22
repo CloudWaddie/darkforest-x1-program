@@ -1,7 +1,7 @@
 use anchor_lang::prelude::*;
 use anchor_lang::system_program;
 
-declare_id!("11111111111111111111111111111111");
+declare_id!("5jBDBgxBePhb9zLhZfFGHYBjaEr8VudWoRfiZ1DurKjk");
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -17,6 +17,7 @@ pub const MAX_PLANETS_PER_PLAYER: u8 = 50;
 pub const UNIVERSE_SIZE: u64 = 1_000_000;
 pub const PERMADATA_PROGRAM: &str = "ECgaMEwH4KLSz3awDo1vz84mSrx5n6h1ZCrbmunB5UxB";
 pub const MAX_ARRIVAL_WINDOW_SECONDS: i64 = 7 * 24 * 60 * 60; // 7 days
+pub const ENTRY_WINDOW_SECONDS: i64 = 7 * 24 * 60 * 60; // 7 days — entry closes after Day 7
 
 // ─── Stealth Mode Constants ───────────────────────────────────────────────────
 
@@ -85,6 +86,8 @@ pub enum DFError {
     TooEarlyForReveal,
     #[msg("Final reveal already triggered")]
     FinalRevealAlreadyTriggered,
+    #[msg("Entry window closed — join next round")]
+    EntryWindowClosed,
 }
 
 // ─── Helper Functions ─────────────────────────────────────────────────────────
@@ -170,14 +173,16 @@ pub struct RoundState {
     pub is_finalized: bool,
     pub stealth_mode_active: bool,
     pub final_stealth_triggered: bool,
+    pub entry_deadline: i64, // start_time + 7 days
     pub bump: u8,
 }
 
 impl RoundState {
     // 8 disc + 8 round_id + 32 admin + 8 start_time + 8 end_time + 4 total_entries
     // + 8 prize_pool + 8 house_collected + 8 move_fees_collected
-    // + 1 is_active + 1 is_finalized + 1 stealth_mode_active + 1 final_stealth_triggered + 1 bump
-    pub const LEN: usize = 8 + 8 + 32 + 8 + 8 + 4 + 8 + 8 + 8 + 1 + 1 + 1 + 1 + 1;
+    // + 1 is_active + 1 is_finalized + 1 stealth_mode_active + 1 final_stealth_triggered
+    // + 8 entry_deadline + 1 bump
+    pub const LEN: usize = 8 + 8 + 32 + 8 + 8 + 4 + 8 + 8 + 8 + 1 + 1 + 1 + 1 + 8 + 1;
 }
 
 #[account]
@@ -599,6 +604,7 @@ pub mod darkforest_x1 {
         round.is_finalized = false;
         round.stealth_mode_active = false;
         round.final_stealth_triggered = false;
+        round.entry_deadline = clock.unix_timestamp + ENTRY_WINDOW_SECONDS;
         round.bump = ctx.bumps.round_state;
 
         msg!("Round {} initialized. Ends: {}", round_id, round.end_time);
@@ -610,6 +616,13 @@ pub mod darkforest_x1 {
         require!(ctx.accounts.round_state.is_active, DFError::RoundNotActive);
         require!(home_x < UNIVERSE_SIZE, DFError::OutOfBounds);
         require!(home_y < UNIVERSE_SIZE, DFError::OutOfBounds);
+
+        // Entry window: only allowed in the first 7 days of the round
+        let now = Clock::get()?.unix_timestamp;
+        require!(
+            now <= ctx.accounts.round_state.entry_deadline,
+            DFError::EntryWindowClosed
+        );
 
         let round_id = ctx.accounts.round_state.round_id;
         let planet_id = planet_id_from_coords(home_x, home_y);

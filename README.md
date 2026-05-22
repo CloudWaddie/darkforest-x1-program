@@ -19,6 +19,10 @@ Dark Forest X1 is a competitive on-chain strategy game where players explore a v
 - **Score = planets owned × level + captures**
 - Capturing a higher-level planet gives more points
 
+### Entry Window
+- **Entry is only open during the first 7 days of a round.** After Day 7 the gate closes — wait for Round 2.
+- Attempting to join after the entry deadline will be rejected on-chain with `EntryWindowClosed`.
+
 ### Winning
 - **Rank 1:** 40% of prize pool
 - **Rank 2:** 20%
