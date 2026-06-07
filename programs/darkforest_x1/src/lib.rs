@@ -94,6 +94,12 @@ pub enum DFError {
     /// Security: move submitted in the same slot as previous — replay/double-spend blocked
     #[msg("Move submitted in same slot as previous move — replay detected")]
     MoveReplayDetected,
+    #[msg("Rank not assigned to any player")]
+    RankNotAssigned,
+    #[msg("Rank already claimed by another player")]
+    RankAlreadyClaimed,
+    #[msg("Player is not assigned to this rank")]
+    PlayerNotRanked,
 }
 
 // ─── Helper Functions ─────────────────────────────────────────────────────────
@@ -312,6 +318,24 @@ pub struct FogReveal {
     pub fleet_departure_time: i64,
     pub fleet_owner: Pubkey,
     pub to_planet_id: u64,
+}
+
+/// Rankings account — stores the top 10 players assigned by admin during finalize_round.
+/// Prevents arbitrary rank claims by unranked players (Critical Vulnerability Fix).
+#[account]
+pub struct Rankings {
+    pub round_id: u64,
+    pub rankings: [Option<Pubkey>; 10],
+    pub claimed: [bool; 10],
+    pub bump: u8,
+}
+
+impl Rankings {
+    pub const LEN: usize = 8
+        + 8
+        + (33 * 10)
+        + (1 * 10)
+        + 1;
 }
 
 // ─── Context Structs ──────────────────────────────────────────────────────────
@@ -674,6 +698,7 @@ pub struct TriggerFinalReveal<'info> {
 }
 
 #[derive(Accounts)]
+#[instruction(rankings: [Option<Pubkey>; 10])]
 pub struct FinalizeRound<'info> {
     #[account(mut)]
     pub admin: Signer<'info>,
@@ -684,6 +709,17 @@ pub struct FinalizeRound<'info> {
         bump = round_state.bump
     )]
     pub round_state: Account<'info, RoundState>,
+
+    #[account(
+        init,
+        payer = admin,
+        space = Rankings::LEN,
+        seeds = [b"rankings", round_state.round_id.to_le_bytes().as_ref()],
+        bump
+    )]
+    pub rankings_account: Account<'info, Rankings>,
+
+    pub system_program: Program<'info, System>,
 }
 
 #[derive(Accounts)]
@@ -704,6 +740,13 @@ pub struct ClaimPrize<'info> {
         bump = player_state.bump
     )]
     pub player_state: Account<'info, PlayerState>,
+
+    #[account(
+        mut,
+        seeds = [b"rankings", round_state.round_id.to_le_bytes().as_ref()],
+        bump = rankings_account.bump
+    )]
+    pub rankings_account: Account<'info, Rankings>,
 
     /// CHECK: Prize pool PDA
     #[account(
@@ -1373,8 +1416,12 @@ pub mod darkforest_x1 {
         Ok(())
     }
 
-    /// Admin finalizes the round after final reveal has been triggered
-    pub fn finalize_round(ctx: Context<FinalizeRound>) -> Result<()> {
+    /// Admin finalizes the round after final reveal has been triggered.
+    /// Stores the top-10 rankings so only assigned players can claim prizes.
+    pub fn finalize_round(
+        ctx: Context<FinalizeRound>,
+        rankings: [Option<Pubkey>; 10],
+    ) -> Result<()> {
         let round = &mut ctx.accounts.round_state;
         require!(
             ctx.accounts.admin.key() == round.admin,
@@ -1387,11 +1434,16 @@ pub mod darkforest_x1 {
         round.is_active = false;
         round.is_finalized = true;
 
+        let rankings_account = &mut ctx.accounts.rankings_account;
+        rankings_account.round_id = round.round_id;
+        rankings_account.rankings = rankings;
+        rankings_account.claimed = [false; 10];
+        rankings_account.bump = ctx.bumps.rankings_account;
+
         msg!("Round {} finalized. Prize pool: {} lamports", round.round_id, round.prize_pool);
         Ok(())
     }
 
-    /// Player claims prize based on final rank
     pub fn claim_prize(ctx: Context<ClaimPrize>, rank: u8) -> Result<()> {
         let round = &ctx.accounts.round_state;
         require!(round.is_finalized, DFError::NotFinalized);
@@ -1399,6 +1451,22 @@ pub mod darkforest_x1 {
 
         let player = &mut ctx.accounts.player_state;
         require!(!player.has_claimed, DFError::AlreadyClaimed);
+
+        let rankings = &mut ctx.accounts.rankings_account;
+        let rank_idx = (rank - 1) as usize;
+
+        let assigned_player = rankings.rankings[rank_idx]
+            .ok_or(DFError::RankNotAssigned)?;
+
+        require!(
+            assigned_player == ctx.accounts.player.key(),
+            DFError::PlayerNotRanked
+        );
+
+        require!(
+            !rankings.claimed[rank_idx],
+            DFError::RankAlreadyClaimed
+        );
 
         let prize_pool = round.prize_pool;
 
@@ -1432,6 +1500,7 @@ pub mod darkforest_x1 {
             prize_amount,
         )?;
 
+        rankings.claimed[rank_idx] = true;
         player.has_claimed = true;
 
         msg!("Player {} claimed rank {} prize: {} lamports",
